@@ -14,6 +14,7 @@ export class TrayPopupApp {
   private routePickerOpen = false;
   private busy = false;
   private pollTimer: number | null = null;
+  private lastBoundsKey = '';
 
   constructor(initialMode: string) {
     this.mode = initialMode.toLowerCase() === 'menu' ? 'menu' : 'widget';
@@ -38,6 +39,7 @@ export class TrayPopupApp {
       void ev.listen<string>('mirrly://tray-mode', ({ payload }) => {
         this.mode = String(payload).toLowerCase() === 'menu' ? 'menu' : 'widget';
         this.routePickerOpen = false;
+        this.lastBoundsKey = '';
         void this.refresh();
       });
       void ev.listen('mirrly://tray-refresh', () => {
@@ -117,6 +119,9 @@ export class TrayPopupApp {
       const targetW = this.mode === 'menu' ? 232 : 300;
       const rect = card.getBoundingClientRect();
       const targetH = Math.max(140, Math.min(540, Math.ceil(rect.height)));
+      const key = `${targetW}x${targetH}`;
+      if (key === this.lastBoundsKey) return;
+      this.lastBoundsKey = key;
       void invoke('tray_resize_popup', { width: targetW, height: targetH });
     });
   }

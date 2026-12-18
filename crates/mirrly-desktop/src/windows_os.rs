@@ -177,10 +177,25 @@ pub fn clamp_tray_popup_to_work_area(
     (x, y)
 }
 
-pub fn compute_tray_popup_position(popup_w: i32, popup_h: i32) -> (i32, i32) {
+pub fn current_cursor_pos() -> Option<(i32, i32)> {
     let mut pt = POINT { x: 0, y: 0 };
     // SAFETY: zero-initialized POINT out-parameter.
-    let got_cursor = unsafe { GetCursorPos(&raw mut pt) } != 0;
+    if unsafe { GetCursorPos(&raw mut pt) } != 0 {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
+pub fn compute_tray_popup_position_for_anchor(
+    anchor: Option<(i32, i32)>,
+    popup_w: i32,
+    popup_h: i32,
+) -> (i32, i32) {
+    let pt = match anchor {
+        Some((x, y)) => POINT { x, y },
+        None => POINT { x: 0, y: 0 },
+    };
     let mut mi: MONITORINFO = unsafe { mem::zeroed() };
     mi.cbSize = mem::size_of::<MONITORINFO>() as u32;
     // SAFETY: valid MONITORINFO struct with cbSize set.
@@ -195,8 +210,10 @@ pub fn compute_tray_popup_position(popup_w: i32, popup_h: i32) -> (i32, i32) {
     }
 
     let w = mi.rcWork;
-    let cx = if got_cursor { pt.x } else { w.right - popup_w / 2 - 16 };
-    let cy = if got_cursor { pt.y } else { w.bottom };
+    let (cx, cy) = match anchor {
+        Some((x, y)) => (x, y),
+        None => (w.right - popup_w / 2 - 16, w.bottom),
+    };
     clamp_tray_popup_to_work_area(cx, cy, popup_w, popup_h, w.left, w.top, w.right, w.bottom)
 }
 

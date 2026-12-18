@@ -29,6 +29,8 @@ const MENU_HEIGHT_LOGICAL: f64 = 340.0;
 static LAST_SHOW_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_TRAY_MODE: Mutex<Option<&'static str>> = Mutex::new(None);
 static LAST_TOOLTIP: Mutex<Option<String>> = Mutex::new(None);
+static LAST_ANCHOR_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+static LAST_POPUP_SIZE: Mutex<(i32, i32)> = Mutex::new((0, 0));
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -53,11 +55,16 @@ fn default_size_for_mode(mode: &str) -> (f64, f64) {
     }
 }
 
-fn position_popup_win(win: &tauri::WebviewWindow, logical_w: f64, logical_h: f64) {
+fn position_popup_win(
+    win: &tauri::WebviewWindow,
+    anchor: Option<(i32, i32)>,
+    logical_w: f64,
+    logical_h: f64,
+) {
     let scale = win.scale_factor().unwrap_or(1.0);
     let phys_w = (logical_w * scale).round() as i32;
     let phys_h = (logical_h * scale).round() as i32;
-    let (px, py) = windows_os::compute_tray_popup_position(phys_w, phys_h);
+    let (px, py) = windows_os::compute_tray_popup_position_for_anchor(anchor, phys_w, phys_h);
     let _ = win.set_position(PhysicalPosition::new(px, py));
 }
 
@@ -107,11 +114,15 @@ pub fn show_tray_popup(app: &AppHandle, raw_mode: &str) {
     *ACTIVE_TRAY_MODE.lock().expect("tray mode") = Some(mode);
     LAST_SHOW_EPOCH_MS.store(now_epoch_ms(), Ordering::Relaxed);
 
+    let anchor = windows_os::current_cursor_pos();
+    *LAST_ANCHOR_POS.lock().expect("tray anchor") = anchor;
+
     let (def_w, def_h) = default_size_for_mode(mode);
+    *LAST_POPUP_SIZE.lock().expect("tray sz") = (def_w.round() as i32, def_h.round() as i32);
 
     if let Some(win) = app.get_webview_window(TRAY_POPUP_LABEL) {
         let _ = win.set_size(LogicalSize::new(def_w, def_h));
-        position_popup_win(&win, def_w, def_h);
+        position_popup_win(&win, anchor, def_w, def_h);
         let _ = win.emit("mirrly://tray-mode", mode);
         let _ = win.show();
         let _ = win.set_focus();
@@ -135,7 +146,7 @@ pub fn show_tray_popup(app: &AppHandle, raw_mode: &str) {
         if let Ok(hwnd) = win.hwnd() {
             windows_os::apply_tray_popup_window_style(hwnd.0 as isize);
         }
-        position_popup_win(&win, def_w, def_h);
+        position_popup_win(&win, anchor, def_w, def_h);
         let _ = win.show();
         let _ = win.set_focus();
     }
@@ -160,10 +171,23 @@ pub fn resize_and_reposition_tray_popup(app: &AppHandle, logical_w: f64, logical
     let Some(win) = app.get_webview_window(TRAY_POPUP_LABEL) else {
         return;
     };
+    if !win.is_visible().unwrap_or(true) {
+        return;
+    }
     let w = logical_w.clamp(210.0, 340.0);
     let h = logical_h.clamp(120.0, 560.0);
+    let wi = w.round() as i32;
+    let hi = h.round() as i32;
+    {
+        let mut last_sz = LAST_POPUP_SIZE.lock().expect("tray sz");
+        if (last_sz.0 - wi).abs() <= 1 && (last_sz.1 - hi).abs() <= 1 {
+            return;
+        }
+        *last_sz = (wi, hi);
+    }
+    let anchor = *LAST_ANCHOR_POS.lock().expect("tray anchor");
     let _ = win.set_size(LogicalSize::new(w, h));
-    position_popup_win(&win, w, h);
+    position_popup_win(&win, anchor, w, h);
 }
 
 pub fn refresh_tray_menu(app: &AppHandle, _lang: &str) {
