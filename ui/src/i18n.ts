@@ -554,6 +554,7 @@ const EN = {
   trayStatusStopped: 'Stopped',
   trayStatusConnecting: 'Connecting',
   trayUpdateAvailable: 'Update available',
+  toastTgElevatedUac: 'Telegram runs as Administrator: approve UAC or restart Telegram normally',
 };
 
 const RU: typeof EN = {
@@ -1110,6 +1111,7 @@ const RU: typeof EN = {
   trayStatusStopped: 'Выкл',
   trayStatusConnecting: 'Подключение',
   trayUpdateAvailable: 'Доступно обновление',
+  toastTgElevatedUac: 'Telegram запущен от имени администратора: подтвердите UAC или перезапустите Telegram обычно',
 };
 
 const FA: typeof EN = {
@@ -1666,6 +1668,7 @@ const FA: typeof EN = {
   trayStatusStopped: 'خاموش',
   trayStatusConnecting: 'در حال اتصال',
   trayUpdateAvailable: 'به‌روزرسانی موجود است',
+  toastTgElevatedUac: 'تلگرام با دسترسی مدیر اجرا شده است: UAC را تأیید کنید یا تلگرام را عادی باز کنید',
 };
 
 export type Dict = typeof EN;

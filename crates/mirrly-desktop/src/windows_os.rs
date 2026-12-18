@@ -17,6 +17,7 @@ use windows_sys::Win32::{
     },
     Graphics::Dwm::DwmSetWindowAttribute,
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+    Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     System::{
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
         Diagnostics::ToolHelp::{
@@ -30,8 +31,8 @@ use windows_sys::Win32::{
             RegSetValueExW,
         },
         Threading::{
-            CreateMutexW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW, WaitForSingleObject,
+            CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+            PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
         },
     },
     UI::{
@@ -456,7 +457,62 @@ pub fn convert_tg_to_web_fallback(tg_url: &str) -> Option<String> {
     }
 }
 
-fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+struct RunningTgClient {
+    path: PathBuf,
+    elevated: bool,
+}
+
+fn is_handle_elevated(hproc: HANDLE) -> Option<bool> {
+    if hproc.is_null() {
+        return None;
+    }
+    let mut tok: HANDLE = ptr::null_mut();
+    // SAFETY: valid process handle passed to OpenProcessToken; tok closed before returning.
+    if unsafe { OpenProcessToken(hproc, TOKEN_QUERY, &raw mut tok) } == 0 || tok.is_null() {
+        return None;
+    }
+    let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut ret_len = 0_u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            tok,
+            TokenElevation,
+            (&raw mut elev).cast(),
+            mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &raw mut ret_len,
+        )
+    };
+    unsafe {
+        CloseHandle(tok);
+    }
+    if ok == 0 {
+        None
+    } else {
+        Some(elev.TokenIsElevated != 0)
+    }
+}
+
+fn is_current_process_elevated() -> bool {
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that requires no closing.
+    is_handle_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false)
+}
+
+pub fn should_elevate_tg_launch(target_elevated: bool, self_elevated: bool) -> bool {
+    target_elevated && !self_elevated
+}
+
+pub fn validate_tg_deep_link(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\'')
+        || !trimmed.to_ascii_lowercase().starts_with("tg://")
+    {
+        return Err("Invalid tg:// deep link".to_owned());
+    }
+    Ok(trimmed)
+}
+
+fn query_process_image_and_elevation(pid: u32) -> Option<(PathBuf, bool)> {
     if pid == 0 {
         return None;
     }
@@ -468,16 +524,20 @@ fn query_process_image_path(pid: u32) -> Option<PathBuf> {
     let mut buf = vec![0_u16; 1024];
     let mut len = buf.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &raw mut len) };
+    let elevated = is_handle_elevated(hproc).unwrap_or(false);
     unsafe {
         CloseHandle(hproc);
     }
     if ok == 0 || len == 0 {
         return None;
     }
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    Some((
+        PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])),
+        elevated,
+    ))
 }
 
-fn enumerate_running_tg_executables() -> (Vec<PathBuf>, HashSet<String>) {
+fn enumerate_running_tg_executables() -> (Vec<RunningTgClient>, HashSet<String>) {
     let mut out = Vec::new();
     let mut fallback_names = HashSet::new();
     let mut seen = HashSet::new();
@@ -494,11 +554,11 @@ fn enumerate_running_tg_executables() -> (Vec<PathBuf>, HashSet<String>) {
             let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
             let exe_name = String::from_utf16_lossy(&pe.szExeFile[..end]).to_ascii_lowercase();
             if KNOWN_TG_PROCESS_EXES.iter().any(|k| *k == exe_name) {
-                if let Some(full) = query_process_image_path(pe.th32ProcessID) {
+                if let Some((full, elevated)) = query_process_image_and_elevation(pe.th32ProcessID) {
                     let low = full.to_string_lossy().to_ascii_lowercase();
                     if full.is_file() && !low.contains(r"\windowsapps\") {
                         if seen.insert(low) {
-                            out.push(full);
+                            out.push(RunningTgClient { path: full, elevated });
                         }
                     }
                 } else {
@@ -674,26 +734,59 @@ fn try_launch_client_exe(exe: &Path, tg_url: &str) -> bool {
     cmd.args(["--", tg_url]).spawn().is_ok()
 }
 
+fn try_launch_client_exe_elevated(exe: &Path, tg_url: &str) -> Result<(), String> {
+    let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file_w: Vec<u16> = exe.to_string_lossy().encode_utf16().chain([0]).collect();
+    let params = format!("-- \"{tg_url}\"");
+    let params_w: Vec<u16> = params.encode_utf16().chain([0]).collect();
+    let dir_w: Option<Vec<u16>> = exe
+        .parent()
+        .map(|d| d.to_string_lossy().encode_utf16().chain([0]).collect());
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { mem::zeroed() };
+    sei.cbSize = mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.lpVerb = verb_w.as_ptr();
+    sei.lpFile = file_w.as_ptr();
+    sei.lpParameters = params_w.as_ptr();
+    sei.lpDirectory = dir_w.as_ref().map_or(ptr::null(), |d| d.as_ptr());
+    sei.nShow = SW_SHOWNORMAL;
+
+    // SAFETY: wide buffers live through ShellExecuteExW synchronous handoff.
+    let ok = unsafe { ShellExecuteExW(&raw mut sei) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == 1223 {
+            return Err("TG_ELEVATED_UAC_CANCELLED".to_owned());
+        }
+        return Err(format!(
+            "Elevated Telegram launch failed ({err}): {}",
+            io::Error::from_raw_os_error(err as i32)
+        ));
+    }
+    Ok(())
+}
+
 /// 5-stage Telegram deep-link launcher matching ZapretMirrlyGUI:
-/// 1) running desktop client (-- tg://, including elevated PID matched by basename),
+/// 1) running desktop client (-- tg://, matching elevation via `runas` if Telegram is Admin while we are Medium),
 /// 2) verified OS tg:// protocol handler (UWP/AppX or existing UserChoice target),
 /// 3) registry classes/ProgIds, 4) standard desktop folders, 5) https://t.me web fallback.
 pub fn open_telegram_deep_link(tg_url: &str) -> Result<String, String> {
-    let trimmed = tg_url.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| c.is_control())
-        || !trimmed.to_ascii_lowercase().starts_with("tg://")
-    {
-        return Err("Invalid tg:// deep link".to_owned());
-    }
+    let trimmed = validate_tg_deep_link(tg_url)?;
+    let self_elevated = is_current_process_elevated();
 
     let (running_direct, running_basenames) = enumerate_running_tg_executables();
-    for exe in running_direct {
-        if try_launch_client_exe(&exe, trimmed) {
-            return Ok(format!(
-                "running:{}",
-                exe.file_name().and_then(|s| s.to_str()).unwrap_or("client")
-            ));
+    for client in running_direct {
+        let name = client
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("client");
+        if should_elevate_tg_launch(client.elevated, self_elevated) {
+            try_launch_client_exe_elevated(&client.path, trimmed)?;
+            return Ok(format!("running-elevated:{name}"));
+        }
+        if try_launch_client_exe(&client.path, trimmed) {
+            return Ok(format!("running:{name}"));
         }
     }
 
@@ -706,8 +799,14 @@ pub fn open_telegram_deep_link(tg_url: &str) -> Result<String, String> {
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if running_basenames.contains(&fname) && try_launch_client_exe(exe, trimmed) {
-                return Ok(format!("running-matched:{fname}"));
+            if running_basenames.contains(&fname) {
+                if !self_elevated {
+                    try_launch_client_exe_elevated(exe, trimmed)?;
+                    return Ok(format!("running-matched-elevated:{fname}"));
+                }
+                if try_launch_client_exe(exe, trimmed) {
+                    return Ok(format!("running-matched:{fname}"));
+                }
             }
         }
     }
@@ -896,6 +995,7 @@ mod tests {
     use super::{
         clamp_tray_popup_to_work_area, convert_tg_to_web_fallback,
         extract_executable_path_from_command, resolve_tg_handler_health,
+        should_elevate_tg_launch, validate_tg_deep_link,
     };
 
     #[test]
@@ -974,5 +1074,24 @@ mod tests {
             None,
             |_| false,
         ));
+    }
+
+    #[test]
+    fn should_elevate_tg_launch_only_when_target_high_and_self_medium() {
+        assert!(should_elevate_tg_launch(true, false));
+        assert!(!should_elevate_tg_launch(false, false));
+        assert!(!should_elevate_tg_launch(true, true));
+        assert!(!should_elevate_tg_launch(false, true));
+    }
+
+    #[test]
+    fn validate_tg_deep_link_rejects_quotes_whitespace_and_non_tg() {
+        assert_eq!(
+            validate_tg_deep_link("tg://socks?server=127.0.0.1&port=10888").unwrap(),
+            "tg://socks?server=127.0.0.1&port=10888"
+        );
+        assert!(validate_tg_deep_link(r#"tg://proxy?a="1""#).is_err());
+        assert!(validate_tg_deep_link("tg://proxy?a=1 2").is_err());
+        assert!(validate_tg_deep_link("https://t.me/WhyOKyHb").is_err());
     }
 }

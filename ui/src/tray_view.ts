@@ -347,9 +347,9 @@ export class TrayPopupApp {
     document.getElementById('tr-primary-toggle')?.addEventListener('click', () => {
       void this.togglePrimary();
     });
-    document.getElementById('tr-tg-connect')?.addEventListener('click', () => {
+    document.getElementById('tr-tg-connect')?.addEventListener('click', async () => {
+      await invoke('tray_hide_popup');
       void invoke('connect_telegram_deep_link');
-      void invoke('tray_hide_popup');
     });
     document.getElementById('tr-copy-link')?.addEventListener('click', () => {
       const link = this.snap?.proxy.link;
@@ -406,9 +406,9 @@ export class TrayPopupApp {
     document.getElementById('tr-primary-toggle')?.addEventListener('click', () => {
       void this.togglePrimary();
     });
-    document.getElementById('tr-tg-connect')?.addEventListener('click', () => {
+    document.getElementById('tr-tg-connect')?.addEventListener('click', async () => {
+      await invoke('tray_hide_popup');
       void invoke('connect_telegram_deep_link');
-      void invoke('tray_hide_popup');
     });
     document.getElementById('tr-win-toggle')?.addEventListener('click', () => {
       void invoke('tray_toggle_main_window');

@@ -955,7 +955,8 @@ class MirrlyDesktopApp implements SheetHost {
       try {
         await invoke('connect_telegram_deep_link');
       } catch (err) {
-        this.showToast(String(err));
+        const msg = String(err);
+        this.showToast(msg.includes('TG_ELEVATED_UAC_CANCELLED') ? d.toastTgElevatedUac : msg);
       }
     });
   }
