@@ -396,9 +396,7 @@ pub fn copy_text_to_clipboard(text: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
-    let route = windows_os::open_telegram_deep_link(&url)?;
-    logs::log_info("Telegram", &format!("Deep-link opened via {route}"));
-    Ok(())
+    windows_os::open_validated_uri(&url)
 }
 
 #[tauri::command]

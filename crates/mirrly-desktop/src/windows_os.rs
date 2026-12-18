@@ -460,13 +460,14 @@ fn query_process_image_path(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
 }
 
-fn enumerate_running_tg_executables() -> Vec<PathBuf> {
+fn enumerate_running_tg_executables() -> (Vec<PathBuf>, HashSet<String>) {
     let mut out = Vec::new();
+    let mut fallback_names = HashSet::new();
     let mut seen = HashSet::new();
     // SAFETY: CreateToolhelp32Snapshot process snapshot closed before returning.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-        return out;
+        return (out, fallback_names);
     }
     let mut pe: PROCESSENTRY32W = unsafe { mem::zeroed() };
     pe.dwSize = mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -483,6 +484,9 @@ fn enumerate_running_tg_executables() -> Vec<PathBuf> {
                             out.push(full);
                         }
                     }
+                } else {
+                    // Elevated or protected process path could not be queried from unelevated helper.
+                    fallback_names.insert(exe_name);
                 }
             }
             if unsafe { Process32NextW(snap, &raw mut pe) } == 0 {
@@ -494,11 +498,13 @@ fn enumerate_running_tg_executables() -> Vec<PathBuf> {
     unsafe {
         CloseHandle(snap);
     }
-    out
+    (out, fallback_names)
 }
 
-fn read_registry_default_string(root: HKEY, subkey: &str) -> Option<String> {
+fn read_registry_string(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
     let sub_w: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+    let val_w: Option<Vec<u16>> = value_name.map(|v| v.encode_utf16().chain([0]).collect());
+    let val_ptr = val_w.as_ref().map_or(ptr::null(), |v| v.as_ptr());
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: NUL-terminated subkey passed to RegOpenKeyExW; closed before return.
     if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
@@ -509,7 +515,7 @@ fn read_registry_default_string(root: HKEY, subkey: &str) -> Option<String> {
     let rc_size = unsafe {
         RegQueryValueExW(
             hkey,
-            ptr::null(),
+            val_ptr,
             ptr::null(),
             &raw mut reg_type,
             ptr::null_mut(),
@@ -525,7 +531,7 @@ fn read_registry_default_string(root: HKEY, subkey: &str) -> Option<String> {
     let rc_data = unsafe {
         RegQueryValueExW(
             hkey,
-            ptr::null(),
+            val_ptr,
             ptr::null(),
             &raw mut reg_type,
             buf.as_mut_ptr().cast(),
@@ -539,6 +545,55 @@ fn read_registry_default_string(root: HKEY, subkey: &str) -> Option<String> {
     let u16_len = (read_len as usize / 2).min(buf.len());
     let end = buf[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
     Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn read_registry_default_string(root: HKEY, subkey: &str) -> Option<String> {
+    read_registry_string(root, subkey, None)
+}
+
+pub fn resolve_tg_handler_health(
+    user_choice_prog_id: Option<&str>,
+    prog_id_cmd: Option<&str>,
+    default_tg_cmd: Option<&str>,
+    file_exists: impl Fn(&Path) -> bool,
+) -> bool {
+    if let Some(pid) = user_choice_prog_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if pid.to_ascii_lowercase().starts_with("appx") {
+            return true;
+        }
+        return prog_id_cmd
+            .and_then(extract_executable_path_from_command)
+            .is_some_and(|p| file_exists(Path::new(&p)));
+    }
+    default_tg_cmd
+        .and_then(extract_executable_path_from_command)
+        .is_some_and(|p| file_exists(Path::new(&p)))
+}
+
+fn is_os_tg_protocol_handler_healthy() -> bool {
+    let user_choice = read_registry_string(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\tg\UserChoice",
+        Some("ProgId"),
+    );
+    let prog_id_cmd = user_choice.as_deref().and_then(|pid| {
+        let sub = format!(r"Software\Classes\{}\shell\open\command", pid.trim());
+        read_registry_default_string(HKEY_CURRENT_USER, &sub)
+            .or_else(|| read_registry_default_string(HKEY_LOCAL_MACHINE, &sub))
+    });
+    let default_cmd = read_registry_default_string(
+        HKEY_CURRENT_USER,
+        r"Software\Classes\tg\shell\open\command",
+    )
+    .or_else(|| {
+        read_registry_default_string(HKEY_LOCAL_MACHINE, r"Software\Classes\tg\shell\open\command")
+    });
+    resolve_tg_handler_health(
+        user_choice.as_deref(),
+        prog_id_cmd.as_deref(),
+        default_cmd.as_deref(),
+        |p| p.is_file(),
+    )
 }
 
 fn enumerate_registry_tg_executables() -> Vec<PathBuf> {
@@ -603,7 +658,8 @@ fn try_launch_client_exe(exe: &Path, tg_url: &str) -> bool {
 }
 
 /// 5-stage Telegram deep-link launcher matching ZapretMirrlyGUI:
-/// 1) running desktop client (-- tg://), 2) OS tg:// protocol handler (UWP/UserChoice),
+/// 1) running desktop client (-- tg://, including elevated PID matched by basename),
+/// 2) verified OS tg:// protocol handler (UWP/AppX or existing UserChoice target),
 /// 3) registry classes/ProgIds, 4) standard desktop folders, 5) https://t.me web fallback.
 pub fn open_telegram_deep_link(tg_url: &str) -> Result<String, String> {
     let trimmed = tg_url.trim();
@@ -614,7 +670,8 @@ pub fn open_telegram_deep_link(tg_url: &str) -> Result<String, String> {
         return Err("Invalid tg:// deep link".to_owned());
     }
 
-    for exe in enumerate_running_tg_executables() {
+    let (running_direct, running_basenames) = enumerate_running_tg_executables();
+    for exe in running_direct {
         if try_launch_client_exe(&exe, trimmed) {
             return Ok(format!(
                 "running:{}",
@@ -623,12 +680,27 @@ pub fn open_telegram_deep_link(tg_url: &str) -> Result<String, String> {
         }
     }
 
-    if open_validated_uri(trimmed).is_ok() {
+    let reg_exes = enumerate_registry_tg_executables();
+    let std_exes = enumerate_standard_tg_executables();
+    if !running_basenames.is_empty() {
+        for exe in reg_exes.iter().chain(std_exes.iter()) {
+            let fname = exe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if running_basenames.contains(&fname) && try_launch_client_exe(exe, trimmed) {
+                return Ok(format!("running-matched:{fname}"));
+            }
+        }
+    }
+
+    if is_os_tg_protocol_handler_healthy() && open_validated_uri(trimmed).is_ok() {
         return Ok("protocol:tg".to_owned());
     }
 
-    for exe in enumerate_registry_tg_executables() {
-        if try_launch_client_exe(&exe, trimmed) {
+    for exe in &reg_exes {
+        if try_launch_client_exe(exe, trimmed) {
             return Ok(format!(
                 "registry:{}",
                 exe.file_name().and_then(|s| s.to_str()).unwrap_or("client")
@@ -636,8 +708,8 @@ pub fn open_telegram_deep_link(tg_url: &str) -> Result<String, String> {
         }
     }
 
-    for exe in enumerate_standard_tg_executables() {
-        if try_launch_client_exe(&exe, trimmed) {
+    for exe in &std_exes {
+        if try_launch_client_exe(exe, trimmed) {
             return Ok(format!(
                 "standard:{}",
                 exe.file_name().and_then(|s| s.to_str()).unwrap_or("client")
@@ -806,7 +878,7 @@ pub fn run_self_elevated_and_wait(args: &str) -> Result<(), String> {
 mod tests {
     use super::{
         clamp_tray_popup_to_work_area, convert_tg_to_web_fallback,
-        extract_executable_path_from_command,
+        extract_executable_path_from_command, resolve_tg_handler_health,
     };
 
     #[test]
@@ -857,5 +929,33 @@ mod tests {
             Some("https://t.me/socks?server=127.0.0.1&port=10888")
         );
         assert_eq!(convert_tg_to_web_fallback("https://t.me/WhyOKyHb"), None);
+    }
+
+    #[test]
+    fn resolve_tg_handler_health_rejects_broken_user_choice_and_allows_appx() {
+        use std::path::Path;
+        // Broken UserChoice (e.g. velogram.tg -> deleted Velogram.exe) MUST return false even if tg key is healthy
+        assert!(!resolve_tg_handler_health(
+            Some("velogram.tg"),
+            Some(r#""C:\Missing\Velogram.exe" -- "%1""#),
+            Some(r#""C:\Existing\Telegram.exe" -- "%1""#),
+            |p| p == Path::new(r"C:\Existing\Telegram.exe"),
+        ));
+
+        // Healthy UserChoice pointing to existing client returns true
+        assert!(resolve_tg_handler_health(
+            Some("tdesktop.tg"),
+            Some(r#""C:\Existing\Telegram.exe" -- "%1""#),
+            None,
+            |p| p == Path::new(r"C:\Existing\Telegram.exe"),
+        ));
+
+        // Microsoft Store UWP AppX handler delegates cleanly to ShellExecuteW
+        assert!(resolve_tg_handler_health(
+            Some("AppX12345abcde"),
+            None,
+            None,
+            |_| false,
+        ));
     }
 }
