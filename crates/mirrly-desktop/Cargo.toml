@@ -1,0 +1,41 @@
+[package]
+name = "mirrly-desktop"
+description = "Mirrly TG Proxy — Lightweight Windows desktop client with canonical mirrlyengine, MirrlyUI WebView2 interface, system tray, and Cloudflare WARP MASQUE VPN"
+version = "2.1.4"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mirrly-proxy"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+getrandom = "0.2"
+mirrlyengine.workspace = true
+mirrly-masque = { path = "../mirrly-masque" }
+mirrly-snake = { path = "../mirrly-snake" }
+mirrly-uwp = { path = "../mirrly-uwp" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+windows-sys.workspace = true
+zeroize.workspace = true
+
+[build-dependencies]
+tauri-build = "2"
+
+[dev-dependencies]
+aes = "0.8"
+ctr = "0.9"
+ring.workspace = true
+
+[lints]
+workspace = true

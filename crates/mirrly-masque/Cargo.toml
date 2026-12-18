@@ -1,0 +1,29 @@
+[package]
+name = "mirrly-masque"
+description = "Cloudflare WARP MASQUE (HTTP/3 + HTTP/2 CONNECT-IP) client, DPAPI identity vault, and Windows VPN tunnel controller for Mirrly TG Proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+ipnet.workspace = true
+mirrly-vpn-service = { path = "../mirrly-vpn-service" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+usque-core = { path = "../usque-core" }
+usque-platform = { path = "../usque-platform" }
+usque-protocol = { path = "../usque-protocol" }
+usque-transport = { path = "../usque-transport" }
+uuid.workspace = true
+windows-sys.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

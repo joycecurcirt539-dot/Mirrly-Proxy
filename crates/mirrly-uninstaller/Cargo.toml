@@ -1,0 +1,19 @@
+[package]
+name = "mirrly-uninstaller"
+description = "Mirrly TG Proxy clean uninstaller for Windows"
+version = "2.1.4"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mirrly-proxy-uninstall"
+path = "src/main.rs"
+
+[dependencies]
+windows-sys.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true

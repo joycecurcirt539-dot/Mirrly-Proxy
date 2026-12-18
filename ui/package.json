@@ -1,0 +1,14 @@
+{
+  "name": "mirrly-tg-proxy-ui",
+  "private": true,
+  "version": "2.1.4",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/main.ts --bundle --minify --target=es2022 --outfile=dist/bundle.js && node copy-static.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

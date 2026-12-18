@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mirrly TG Proxy</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="mirrly-body">
+  <video id="wallpaper-video" class="bg-media hidden" autoplay loop muted playsinline preload="metadata" aria-hidden="true"></video>
+  <img id="wallpaper-img" class="bg-media hidden" alt="" aria-hidden="true" />
+  <canvas id="wallpaper-gl" class="bg-media hidden" aria-hidden="true"></canvas>
+  <div id="wallpaper-scrim" class="bg-scrim" aria-hidden="true"></div>
+  <div class="bg-vignette" aria-hidden="true"></div>
+  <canvas id="particle-canvas" class="particle-layer" aria-hidden="true"></canvas>
+
+  <div class="app-shell">
+    <main id="screen-root" class="screen-root"></main>
+    <section id="subscreen-layer" class="subscreen-layer hidden" aria-hidden="true" inert></section>
+    <div id="sheet-layer" class="sheet-layer hidden" aria-hidden="true" inert></div>
+    <div id="sr-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+  </div>
+
+  <script src="bundle.js"></script>
+</body>
+</html>

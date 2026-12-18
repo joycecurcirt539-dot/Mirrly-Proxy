@@ -1,0 +1,17 @@
+/target
+/ui/node_modules
+/ui/dist
+/dist
+/crates/mirrly-desktop/gen
+/scratch
+/.agents
+/brag-output*
+GEMINI.md
+*.log
+*.orig
+*.bak
+*.tmp
+*.wav
+*.mp3
+.DS_Store
+Thumbs.db

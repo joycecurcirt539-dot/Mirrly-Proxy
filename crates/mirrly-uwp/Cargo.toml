@@ -1,0 +1,12 @@
+[package]
+name = "mirrly-uwp"
+description = "Windows UWP AppContainer LoopbackExempt detection and remediation for Unigram compatibility"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+windows-sys.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,33 @@
+[package]
+name = "mirrly-installer"
+description = "Mirrly TG Proxy bespoke MirrlyUI Windows setup installer"
+version = "2.1.4"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "MirrlyProxy-Setup"
+path = "src/main.rs"
+
+[features]
+default = []
+embed-payloads = []
+
+[dependencies]
+mirrly-uwp = { path = "../mirrly-uwp" }
+windows-sys.workspace = true
+windows-numerics = "0.3.1"
+windows = { version = "0.62.2", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+] }
+
+[build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true
