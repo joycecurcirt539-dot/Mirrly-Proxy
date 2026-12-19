@@ -370,23 +370,45 @@ pub fn masque_clear_account(state: State<'_, Arc<AppState>>) -> Result<(), Strin
 
 #[tauri::command]
 pub async fn connect_telegram_deep_link(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    if !state.proxy.is_running() {
-        let mode = state.config.lock().expect("cfg").proxy_mode.clone();
-        if mode == "MTPROTO" || mode == "SOCKS5" {
-            let _ = state.start_proxy_sync()?;
+    let s = state.inner().clone();
+    let route = run_off_tokio(move || -> Result<String, String> {
+        let (active_mode, proxy_mode) = {
+            let cfg = s.config.lock().expect("cfg");
+            (cfg.active_mode.clone(), cfg.proxy_mode.clone())
+        };
+        if active_mode.eq_ignore_ascii_case("VPN") && !s.proxy.is_running() {
+            return Err("Telegram proxy deep-link requires MTProto or SOCKS5 mode".to_owned());
+        }
+        let started_snap = if !s.proxy.is_running() {
+            if proxy_mode.eq_ignore_ascii_case("MTPROTO")
+                || proxy_mode.eq_ignore_ascii_case("SOCKS5")
+            {
+                Some(s.start_proxy_sync()?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let url = {
+            let cfg = s.config.lock().expect("cfg");
+            let snap = started_snap.unwrap_or_else(|| s.proxy.snapshot(&cfg));
+            snap.link
+        };
+        windows_os::open_telegram_deep_link(&url)
+    })
+    .await?;
+
+    match route {
+        Ok(via) => {
+            logs::log_info("Telegram", &format!("Deep-link opened via {via}"));
+            Ok(())
+        }
+        Err(err) => {
+            logs::log_error("Telegram", &format!("Deep-link failed: {err}"));
+            Err(err)
         }
     }
-    let url = {
-        let cfg = state.config.lock().expect("cfg");
-        if cfg.proxy_mode.eq_ignore_ascii_case("SOCKS5") {
-            cfg.socks5_link()
-        } else {
-            cfg.mtproto_link()
-        }
-    };
-    let route = windows_os::open_telegram_deep_link(&url)?;
-    logs::log_info("Telegram", &format!("Deep-link opened via {route}"));
-    Ok(())
 }
 
 #[tauri::command]

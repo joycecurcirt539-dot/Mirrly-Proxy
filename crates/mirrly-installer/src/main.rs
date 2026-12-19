@@ -575,12 +575,9 @@ fn create_shortcut(lnk: &Path, target: &Path, workdir: &Path, desc: &str) -> Res
 }
 
 fn launch_user_process(exe: &Path) {
-    if is_elevated() {
-        // Explorer runs in the logged-in user's standard medium-integrity desktop token.
-        let _ = Command::new("explorer.exe").arg(exe).spawn();
-    } else {
-        let _ = Command::new(exe).spawn();
-    }
+    // Release mirrly-proxy.exe embeds requireAdministrator to match elevated Telegram clients;
+    // launching directly from an already-elevated installer avoids a duplicate UAC prompt.
+    let _ = Command::new(exe).spawn();
 }
 
 struct InstallerUi {

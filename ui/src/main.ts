@@ -87,6 +87,7 @@ class MirrlyDesktopApp implements SheetHost {
   private lastFocusBeforeSheet: HTMLElement | null = null;
   private mainConnectInFlight = false;
   private mainDisconnectInFlight = false;
+  private mainTgConnectInFlight = false;
 
   public async boot(): Promise<void> {
     window.addEventListener('keydown', (e) => {
@@ -948,15 +949,20 @@ class MirrlyDesktopApp implements SheetHost {
         await this.refreshState(true);
         return;
       }
-      if (!this.snap.proxy.running) {
-        this.showToast(d.toastStartFirst);
-        return;
-      }
+      if (this.mainTgConnectInFlight) return;
+      this.mainTgConnectInFlight = true;
       try {
         await invoke('connect_telegram_deep_link');
+        await this.refreshState(true);
       } catch (err) {
+        const fallbackLink = this.snap?.proxy?.link;
+        if (fallbackLink) {
+          await invoke('copy_text_to_clipboard', { text: fallbackLink }).catch(() => undefined);
+        }
         const msg = String(err);
         this.showToast(msg.includes('TG_ELEVATED_UAC_CANCELLED') ? d.toastTgElevatedUac : msg);
+      } finally {
+        this.mainTgConnectInFlight = false;
       }
     });
   }

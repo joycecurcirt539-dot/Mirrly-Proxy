@@ -312,6 +312,13 @@ fn run_uninstall_steps(
 
     on_progress(55, "Removing shortcuts and Windows startup keys...");
     delete_registry_value_cu(RUN_KEY, "MirrlyTgProxy");
+    let _ = Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", "MirrlyTgProxyAutostart", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
     delete_registry_key_lm(UNINSTALL_KEY);
     delete_registry_key_cu(UNINSTALL_KEY);
     remove_shortcuts();

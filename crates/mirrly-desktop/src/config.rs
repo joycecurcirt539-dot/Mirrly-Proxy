@@ -329,15 +329,20 @@ impl DesktopConfig {
     }
 
     pub fn mtproto_link(&self) -> String {
+        self.mtproto_link_for_port(self.mtproto_port)
+    }
+
+    pub fn mtproto_link_for_port(&self, port: u16) -> String {
         let secret = self.formatted_mtproto_secret();
-        format!(
-            "tg://proxy?server=127.0.0.1&port={}&secret={secret}",
-            self.mtproto_port
-        )
+        format!("tg://proxy?server=127.0.0.1&port={port}&secret={secret}")
     }
 
     pub fn socks5_link(&self) -> String {
-        let base = format!("tg://socks?server=127.0.0.1&port={}", self.socks5_port);
+        self.socks5_link_for_port(self.socks5_port)
+    }
+
+    pub fn socks5_link_for_port(&self, port: u16) -> String {
+        let base = format!("tg://socks?server=127.0.0.1&port={port}");
         if !self.socks5_username.trim().is_empty() {
             format!(
                 "{base}&user={}&pass={}",
@@ -553,6 +558,8 @@ mod tests {
         assert_eq!(loaded.socks5_password, "s3cr3t!Password");
         assert!(loaded.mtproto_link().starts_with("tg://proxy?server=127.0.0.1&port=10443&secret=ee0123456789abcdef0123456789abcdef"));
         assert_eq!(loaded.socks5_link(), "tg://socks?server=127.0.0.1&port=10888&user=alice&pass=s3cr3t%21Password");
+        assert!(loaded.mtproto_link_for_port(10999).starts_with("tg://proxy?server=127.0.0.1&port=10999&secret=ee0123456789abcdef0123456789abcdef"));
+        assert_eq!(loaded.socks5_link_for_port(10998), "tg://socks?server=127.0.0.1&port=10998&user=alice&pass=s3cr3t%21Password");
         let _ = fs::remove_dir_all(dir);
     }
 

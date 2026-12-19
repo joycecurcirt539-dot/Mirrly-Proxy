@@ -3221,6 +3221,12 @@ body.tray-mode .screen-root {
   flex-shrink: 0;
 }
 
+.tray-tg-sq.dim,
+.tray-tg-sq:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .tray-divider {
   height: 1px;
   background: rgba(255, 255, 255, 0.08);

@@ -3,8 +3,9 @@
 use std::{
     collections::HashSet,
     env, io, mem,
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     ptr,
     sync::Arc,
 };
@@ -13,12 +14,13 @@ use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HWND,
-        INVALID_HANDLE_VALUE, LPARAM, POINT,
+        INVALID_HANDLE_VALUE, LPARAM, POINT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
     },
     Graphics::Dwm::DwmSetWindowAttribute,
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     System::{
+        Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -39,8 +41,9 @@ use windows_sys::Win32::{
         Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST},
         Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW},
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, SW_HIDE, SW_SHOWNORMAL,
-            SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+            ASFW_ANY, AllowSetForegroundWindow, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW,
+            SW_HIDE, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+            WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
         },
     },
 };
@@ -49,7 +52,39 @@ const SINGLE_INSTANCE_MUTEX: &str = r"Local\MirrlyTgProxySingleInstanceMutexV1";
 pub const WAKE_PIPE_NAME: &str = r"\\.\pipe\mirrly-tg-proxy-ui-wake-v1";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "MirrlyTgProxy";
+const AUTOSTART_TASK_NAME: &str = "MirrlyTgProxyAutostart";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DWM_SUBKEY: &str = r"Software\Microsoft\Windows\DWM";
+
+struct ComAptGuard {
+    should_uninit: bool,
+}
+
+impl ComAptGuard {
+    fn enter() -> Self {
+        // SAFETY: STA COM init on current OS thread is paired cleanly with CoUninitialize on drop.
+        let hr = unsafe {
+            CoInitializeEx(
+                ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE || (hr != RPC_E_CHANGED_MODE && hr >= 0),
+        }
+    }
+}
+
+impl Drop for ComAptGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: matches successful CoInitializeEx in ComAptGuard::enter.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 pub struct SingleInstanceGuard(HANDLE);
 
@@ -282,7 +317,133 @@ fn query_reg_dword(hkey: HKEY, name: &str) -> Option<u32> {
     }
 }
 
+pub fn build_autostart_command_line(exe: &Path) -> String {
+    format!("\"{}\" --minimized", exe.display())
+}
+
+fn remove_legacy_run_autostart() -> Result<(), String> {
+    let subkey: Vec<u16> = RUN_SUBKEY.encode_utf16().chain([0]).collect();
+    let val_name: Vec<u16> = RUN_VALUE_NAME.encode_utf16().chain([0]).collect();
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: valid HKCU path.
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey) };
+    if rc != 0 {
+        return Err(format!("RegOpenKeyExW failed ({rc})"));
+    }
+    // SAFETY: val_name is NUL-terminated.
+    let status = unsafe { RegDeleteValueW(hkey, val_name.as_ptr()) };
+    // SAFETY: valid hkey.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if status == 0 || status == 2 {
+        Ok(())
+    } else {
+        Err(format!("RegDeleteValueW failed ({status})"))
+    }
+}
+
+fn decode_task_xml_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.len() >= 4 && bytes[1] == 0 && bytes[3] == 0 {
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+pub fn task_xml_matches_autostart(xml: &str, expected_exe: &Path) -> bool {
+    let low_xml = xml.to_ascii_lowercase();
+    let low_exe = expected_exe.to_string_lossy().to_ascii_lowercase();
+    low_xml.contains("<runlevel>highestavailable</runlevel>")
+        && low_xml.contains(&low_exe)
+        && low_xml.contains("--minimized")
+}
+
+fn is_scheduled_autostart_up_to_date(expected_exe: &Path) -> bool {
+    let Ok(out) = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let xml = decode_task_xml_bytes(&out.stdout);
+    task_xml_matches_autostart(&xml, expected_exe)
+}
+
+fn set_scheduled_autostart(enabled: bool) -> Result<(), String> {
+    if enabled {
+        let exe = env::current_exe().map_err(|e| e.to_string())?;
+        if is_scheduled_autostart_up_to_date(&exe) {
+            return Ok(());
+        }
+        let tr = build_autostart_command_line(&exe);
+        let out = Command::new("schtasks.exe")
+            .args([
+                "/Create",
+                "/F",
+                "/TN",
+                AUTOSTART_TASK_NAME,
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+                "/TR",
+                &tr,
+            ])
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to invoke schtasks: {e}"))?;
+        if !out.status.success() {
+            let err = decode_task_xml_bytes(&out.stderr);
+            let msg = err.trim();
+            return Err(if msg.is_empty() {
+                format!("schtasks /Create failed ({})", out.status)
+            } else {
+                format!("schtasks /Create failed: {msg}")
+            });
+        }
+        Ok(())
+    } else {
+        let _ = Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        Ok(())
+    }
+}
+
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    if is_current_process_elevated() {
+        // Elevated apps (requireAdministrator) are skipped by HKCU\...\Run on Windows logon;
+        // use Task Scheduler /RL HIGHEST and migrate away any stale Run key entry.
+        let _ = remove_legacy_run_autostart();
+        return set_scheduled_autostart(enabled);
+    }
+
+    if !enabled {
+        return remove_legacy_run_autostart();
+    }
+
     let subkey: Vec<u16> = RUN_SUBKEY.encode_utf16().chain([0]).collect();
     let val_name: Vec<u16> = RUN_VALUE_NAME.encode_utf16().chain([0]).collect();
     let mut hkey: HKEY = ptr::null_mut();
@@ -292,9 +453,9 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         return Err(format!("RegOpenKeyExW failed ({rc})"));
     }
 
-    let result = if enabled {
+    let result = {
         let exe = env::current_exe().map_err(|e| e.to_string())?;
-        let cmd = format!("\"{}\" --minimized", exe.display());
+        let cmd = build_autostart_command_line(&exe);
         let wide_val: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
         let byte_len = (wide_val.len() * 2) as u32;
         // SAFETY: wide_val is NUL-terminated UTF-16 buffer matching byte_len.
@@ -312,14 +473,6 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
             Ok(())
         } else {
             Err(format!("RegSetValueExW failed ({status})"))
-        }
-    } else {
-        // SAFETY: val_name is NUL-terminated.
-        let status = unsafe { RegDeleteValueW(hkey, val_name.as_ptr()) };
-        if status == 0 || status == 2 {
-            Ok(())
-        } else {
-            Err(format!("RegDeleteValueW failed ({status})"))
         }
     };
 
@@ -342,6 +495,11 @@ pub fn open_validated_uri(uri: &str) -> Result<(), String> {
     }
     if trimmed.contains('\0') {
         return Err("Invalid NUL byte in URI".to_owned());
+    }
+    let _com = ComAptGuard::enter();
+    // SAFETY: permit launched shell handler / Telegram window to take foreground cleanly.
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
     }
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
     let target: Vec<u16> = trimmed.encode_utf16().chain([0]).collect();
@@ -374,6 +532,7 @@ const KNOWN_TG_PROCESS_EXES: &[&str] = &[
     "64gram.exe",
     "materialgram.exe",
     "exteragram.exe",
+    "unigram.exe",
 ];
 
 const KNOWN_TG_PROGIDS: &[&str] = &[
@@ -384,6 +543,8 @@ const KNOWN_TG_PROGIDS: &[&str] = &[
     "64gram.tg",
     "materialgram.tg",
     "exteragram.tg",
+    "unigram.tg",
+    "Telegram.Desktop.tg",
 ];
 
 fn expand_windows_env_vars(input: &str) -> String {
@@ -727,6 +888,10 @@ fn enumerate_standard_tg_executables() -> Vec<PathBuf> {
 }
 
 fn try_launch_client_exe(exe: &Path, tg_url: &str) -> bool {
+    // SAFETY: allow the launched Telegram instance to raise its confirmation dialog cleanly.
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
     let mut cmd = Command::new(exe);
     if let Some(dir) = exe.parent() {
         cmd.current_dir(dir);
@@ -735,6 +900,10 @@ fn try_launch_client_exe(exe: &Path, tg_url: &str) -> bool {
 }
 
 fn try_launch_client_exe_elevated(exe: &Path, tg_url: &str) -> Result<(), String> {
+    let _com = ComAptGuard::enter();
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
     let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
     let file_w: Vec<u16> = exe.to_string_lossy().encode_utf16().chain([0]).collect();
     let params = format!("-- \"{tg_url}\"");
@@ -767,12 +936,14 @@ fn try_launch_client_exe_elevated(exe: &Path, tg_url: &str) -> Result<(), String
 }
 
 /// 5-stage Telegram deep-link launcher matching ZapretMirrlyGUI:
-/// 1) running desktop client (-- tg://, matching elevation via `runas` if Telegram is Admin while we are Medium),
+/// 1) running desktop client (-- tg://, zero-UAC when elevated via manifest; `runas` fallback when Medium IL),
 /// 2) verified OS tg:// protocol handler (UWP/AppX or existing UserChoice target),
 /// 3) registry classes/ProgIds, 4) standard desktop folders, 5) https://t.me web fallback.
 pub fn open_telegram_deep_link(tg_url: &str) -> Result<String, String> {
     let trimmed = validate_tg_deep_link(tg_url)?;
+    let _com = ComAptGuard::enter();
     let self_elevated = is_current_process_elevated();
+    let mut uac_cancelled = false;
 
     let (running_direct, running_basenames) = enumerate_running_tg_executables();
     for client in running_direct {
@@ -782,8 +953,14 @@ pub fn open_telegram_deep_link(tg_url: &str) -> Result<String, String> {
             .and_then(|s| s.to_str())
             .unwrap_or("client");
         if should_elevate_tg_launch(client.elevated, self_elevated) {
-            try_launch_client_exe_elevated(&client.path, trimmed)?;
-            return Ok(format!("running-elevated:{name}"));
+            match try_launch_client_exe_elevated(&client.path, trimmed) {
+                Ok(()) => return Ok(format!("running-elevated:{name}")),
+                Err(err) if err == "TG_ELEVATED_UAC_CANCELLED" => {
+                    uac_cancelled = true;
+                    continue;
+                }
+                Err(_) => continue,
+            }
         }
         if try_launch_client_exe(&client.path, trimmed) {
             return Ok(format!("running:{name}"));
@@ -801,14 +978,24 @@ pub fn open_telegram_deep_link(tg_url: &str) -> Result<String, String> {
                 .unwrap_or_default();
             if running_basenames.contains(&fname) {
                 if !self_elevated {
-                    try_launch_client_exe_elevated(exe, trimmed)?;
-                    return Ok(format!("running-matched-elevated:{fname}"));
+                    match try_launch_client_exe_elevated(exe, trimmed) {
+                        Ok(()) => return Ok(format!("running-matched-elevated:{fname}")),
+                        Err(err) if err == "TG_ELEVATED_UAC_CANCELLED" => {
+                            uac_cancelled = true;
+                            continue;
+                        }
+                        Err(_) => {}
+                    }
                 }
                 if try_launch_client_exe(exe, trimmed) {
                     return Ok(format!("running-matched:{fname}"));
                 }
             }
         }
+    }
+
+    if uac_cancelled {
+        return Err("TG_ELEVATED_UAC_CANCELLED".to_owned());
     }
 
     if is_os_tg_protocol_handler_healthy() && open_validated_uri(trimmed).is_ok() {
@@ -992,10 +1179,12 @@ pub fn run_self_elevated_and_wait(args: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
-        clamp_tray_popup_to_work_area, convert_tg_to_web_fallback,
-        extract_executable_path_from_command, resolve_tg_handler_health,
-        should_elevate_tg_launch, validate_tg_deep_link,
+        KNOWN_TG_PROCESS_EXES, clamp_tray_popup_to_work_area, convert_tg_to_web_fallback,
+        extract_executable_path_from_command, resolve_tg_handler_health, should_elevate_tg_launch,
+        task_xml_matches_autostart, validate_tg_deep_link,
     };
 
     #[test]
@@ -1093,5 +1282,20 @@ mod tests {
         assert!(validate_tg_deep_link(r#"tg://proxy?a="1""#).is_err());
         assert!(validate_tg_deep_link("tg://proxy?a=1 2").is_err());
         assert!(validate_tg_deep_link("https://t.me/WhyOKyHb").is_err());
+    }
+
+    #[test]
+    fn known_tg_processes_include_unigram_and_autostart_xml_verifies_highest_runlevel() {
+        assert!(KNOWN_TG_PROCESS_EXES.contains(&"unigram.exe"));
+        assert!(KNOWN_TG_PROCESS_EXES.contains(&"telegram.exe"));
+        let xml = r#"<Task><Principals><Principal><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Actions><Exec><Command>"C:\Program Files\Mirrly Proxy\mirrly-proxy.exe"</Command><Arguments>--minimized</Arguments></Exec></Actions></Task>"#;
+        assert!(task_xml_matches_autostart(
+            xml,
+            Path::new(r"C:\Program Files\Mirrly Proxy\mirrly-proxy.exe")
+        ));
+        assert!(!task_xml_matches_autostart(
+            &xml.replace("HighestAvailable", "LeastPrivilege"),
+            Path::new(r"C:\Program Files\Mirrly Proxy\mirrly-proxy.exe")
+        ));
     }
 }

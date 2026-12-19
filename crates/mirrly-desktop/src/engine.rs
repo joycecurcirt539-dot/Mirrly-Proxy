@@ -913,7 +913,13 @@ impl ProxyEngineController {
         };
 
         let link = if is_socks5 {
-            cfg.socks5_link()
+            if running && port > 0 {
+                cfg.socks5_link_for_port(port)
+            } else {
+                cfg.socks5_link()
+            }
+        } else if running && port > 0 {
+            cfg.mtproto_link_for_port(port)
         } else {
             cfg.mtproto_link()
         };

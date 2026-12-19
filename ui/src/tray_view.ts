@@ -154,7 +154,7 @@ export class TrayPopupApp {
             <span class="tray-m-ico" style="color:${statusColor}">${ACTION_ICONS.power}</span>
             <span>${esc(toggleLabel)}</span>
           </button>
-          <button type="button" class="tray-menu-item ${c.activeMode === 'VPN' ? 'dim' : ''}" id="tr-tg-connect" role="menuitem">
+          <button type="button" class="tray-menu-item ${c.activeMode === 'VPN' ? 'dim' : ''}" id="tr-tg-connect" role="menuitem" ${c.activeMode === 'VPN' ? 'disabled' : ''}>
             <span class="tray-m-ico">${ACTION_ICONS.telegram}</span>
             <span>${esc(d.trayMenuConnectTg)}</span>
           </button>
@@ -283,7 +283,7 @@ export class TrayPopupApp {
           <button type="button" class="tray-primary-btn ${isPrimaryActive ? 'stop' : ''}" id="tr-primary-toggle" ${this.busy ? 'disabled' : ''}>
             <span>${esc(isPrimaryActive ? d.trayBtnStop : d.trayBtnConnect)}</span>
           </button>
-          <button type="button" class="tray-tg-sq" id="tr-tg-connect" title="${esc(d.trayMenuConnectTg)}" aria-label="${esc(d.trayMenuConnectTg)}">
+          <button type="button" class="tray-tg-sq ${c.activeMode === 'VPN' ? 'dim' : ''}" id="tr-tg-connect" title="${esc(d.trayMenuConnectTg)}" aria-label="${esc(d.trayMenuConnectTg)}" ${c.activeMode === 'VPN' || this.busy ? 'disabled' : ''}>
             ${ACTION_ICONS.telegram}
           </button>
         </div>
@@ -340,6 +340,24 @@ export class TrayPopupApp {
     }
   }
 
+  private async connectTelegram(): Promise<void> {
+    if (this.busy || !this.snap || this.snap.config.activeMode === 'VPN') return;
+    this.busy = true;
+    try {
+      await invoke('tray_hide_popup');
+      await invoke('connect_telegram_deep_link');
+      await this.refresh();
+    } catch {
+      const link = this.snap.proxy?.link;
+      if (link) {
+        await invoke('copy_text_to_clipboard', { text: link }).catch(() => undefined);
+      }
+      await invoke('tray_open_main', { section: null }).catch(() => undefined);
+    } finally {
+      this.busy = false;
+    }
+  }
+
   private bindMenuEvents(): void {
     document.getElementById('tr-win-toggle')?.addEventListener('click', () => {
       void invoke('tray_toggle_main_window');
@@ -347,9 +365,8 @@ export class TrayPopupApp {
     document.getElementById('tr-primary-toggle')?.addEventListener('click', () => {
       void this.togglePrimary();
     });
-    document.getElementById('tr-tg-connect')?.addEventListener('click', async () => {
-      await invoke('tray_hide_popup');
-      void invoke('connect_telegram_deep_link');
+    document.getElementById('tr-tg-connect')?.addEventListener('click', () => {
+      void this.connectTelegram();
     });
     document.getElementById('tr-copy-link')?.addEventListener('click', () => {
       const link = this.snap?.proxy.link;
@@ -406,9 +423,8 @@ export class TrayPopupApp {
     document.getElementById('tr-primary-toggle')?.addEventListener('click', () => {
       void this.togglePrimary();
     });
-    document.getElementById('tr-tg-connect')?.addEventListener('click', async () => {
-      await invoke('tray_hide_popup');
-      void invoke('connect_telegram_deep_link');
+    document.getElementById('tr-tg-connect')?.addEventListener('click', () => {
+      void this.connectTelegram();
     });
     document.getElementById('tr-win-toggle')?.addEventListener('click', () => {
       void invoke('tray_toggle_main_window');
